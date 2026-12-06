@@ -29,13 +29,20 @@ class Reject(ValueError):
 
 
 def _text(value, low, high, stage):
+    """Length-bounded string check; length counts Unicode characters."""
     if not isinstance(value, str):
         raise Reject(stage)
     if not low <= len(value) <= high:
         raise Reject(stage)
-    if not value.isascii():
-        raise Reject(stage)
     return value
+
+
+def _ascii_digits(text, length):
+    return (
+        isinstance(text, str)
+        and len(text) == length
+        and all("0" <= char <= "9" for char in text)
+    )
 
 
 def _count(value, low, high, stage):
@@ -81,7 +88,7 @@ def parse_document(document):
     header = document["header"]
     if not isinstance(header, dict) or set(header) != {"signature", "regions"}:
         raise Reject("header")
-    if header["signature"].lower() != SIGNATURE.lower():
+    if header["signature"] != SIGNATURE:
         raise Reject("header")
     regions = header["regions"]
     if not isinstance(regions, list) or len(regions) > MAX_REGIONS:
@@ -89,6 +96,8 @@ def parse_document(document):
     seen = []
     for item in regions:
         token = _token(item, "header")
+        if token in seen:
+            raise Reject("header")
         seen.append(token)
 
     blocks = document["blocks"]
@@ -103,7 +112,7 @@ def parse_document(document):
             _text(block["note"], 1, MAX_LINE_LEN, "block")
             kept.append({"kind": "note", "note": block["note"]})
             continue
-        if not set(block) >= {"id", "start", "end", "lines", "settings"}:
+        if set(block) != {"id", "start", "end", "lines", "settings"}:
             raise Reject("block")
         identifier = block["id"]
         if not isinstance(identifier, str):
@@ -147,30 +156,34 @@ def parse_timestamp(text):
     """Decode one HH:MM:SS.mmm stamp into milliseconds."""
     if not isinstance(text, str) or len(text) != 12:
         raise Reject("timing")
-    head, _, tail = text.partition(".")
-    fields = head.split(":")
-    if len(fields) != 3:
+    if text[2] != ":" or text[5] != ":" or text[8] != ".":
         raise Reject("timing")
-    hours, minutes, seconds = fields
-    if not (len(hours) == 2 and len(minutes) == 2 and len(seconds) == 2):
+    hours_text, minutes_text, seconds_text, millis_text = (
+        text[0:2], text[3:5], text[6:8], text[9:12]
+    )
+    if not (
+        _ascii_digits(hours_text, 2)
+        and _ascii_digits(minutes_text, 2)
+        and _ascii_digits(seconds_text, 2)
+        and _ascii_digits(millis_text, 3)
+    ):
         raise Reject("timing")
-    if not hours.isdigit() or not minutes.isdigit() or not seconds.isdigit():
+    hour = int(hours_text)
+    minute = int(minutes_text)
+    second = int(seconds_text)
+    millis = int(millis_text)
+    if hour > 99 or minute > 59 or second > 59:
         raise Reject("timing")
-    if not tail.isdigit() or len(tail) != 3:
-        raise Reject("timing")
-    hour = int(hours)
-    minute = int(minutes)
-    second = int(seconds)
-    if hour > 99:
-        raise Reject("timing")
-    return ((hour * 60 + minute) * 60 + second) * 1000
+    return ((hour * 60 + minute) * 60 + second) * 1000 + millis
 
 
 def cue_span(cue):
     """Window of one cue in milliseconds; a zero or negative span rejects."""
+    if not isinstance(cue, dict) or "start" not in cue or "end" not in cue:
+        raise Reject("timing")
     start = parse_timestamp(cue["start"])
     end = parse_timestamp(cue["end"])
-    if end < start:
+    if end <= start:
         raise Reject("timing")
     if end - start > MAX_SPAN:
         raise Reject("timing")
@@ -179,8 +192,10 @@ def cue_span(cue):
 
 def apply_settings(cue):
     """Normalise cue settings, filling the documented defaults."""
+    if not isinstance(cue, dict) or not isinstance(cue.get("settings"), dict):
+        raise Reject("setting")
     settings = cue["settings"]
-    result = {"align": "start", "line": 0, "position": 0, "size": 100}
+    result = dict(DEFAULT_SETTINGS)
     for key, value in settings.items():
         if key == "align":
             if value not in ALIGNMENTS:
@@ -198,14 +213,29 @@ def apply_settings(cue):
 
 
 def layout(document):
-    """Resolve blocks into ordered cue windows; starts must not move backwards."""
+    """Resolve blocks into ordered cue windows; starts must not move backwards.
+
+    Block appearance order is the chronological order, so rows are returned in
+    that order and never re-sorted.  Timing is resolved for every cue before
+    settings are normalised, matching the fixed stage order; any failure stops
+    the pipeline at its stage.
+    """
     state = parse_document(document)
-    rows = []
-    previous = None
-    for block in state["blocks"]:
-        if block["kind"] == "note":
-            continue
+    cue_blocks = [block for block in state["blocks"] if block["kind"] == "cue"]
+
+    # Timing stage: decode every window and enforce non-decreasing starts.
+    resolved = []
+    previous_start = None
+    for block in cue_blocks:
         span = cue_span(block)
+        if previous_start is not None and span["start"] < previous_start:
+            raise Reject("timing")
+        resolved.append((block, span))
+        previous_start = span["start"]
+
+    # Setting stage: normalise every cue's settings with documented defaults.
+    rows = []
+    for block, span in resolved:
         settings = apply_settings(block)
         rows.append(
             {
@@ -217,17 +247,19 @@ def layout(document):
                 "settings": settings,
             }
         )
-        previous = span["start"]
-    rows.sort(key=lambda row: row["start"])
     return rows
 
 
 def _reject(stage, reason, policy):
+    try:
+        reached = STAGES.index(stage) + 1
+    except ValueError:
+        reached = len(STAGES)
     return {
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[:reached]),
         "policy": policy,
         "cues": [],
         "cue_count": 0,
@@ -247,7 +279,10 @@ def check_document(document, policy=DEFAULT_POLICY):
     try:
         rows = layout(document)
     except Reject as exc:
-        reason = "timeline" if exc.stage == "timing" else "settings"
+        reason = {
+            "timing": "timeline",
+            "setting": "settings",
+        }.get(exc.stage, "document_shape")
         return _reject(exc.stage, reason, policy)
     if policy == "strict":
         for index, row in enumerate(rows):
@@ -256,7 +291,7 @@ def check_document(document, policy=DEFAULT_POLICY):
             settings = row["settings"]
             if settings["position"] < SAFE_LEFT:
                 return _reject("policy", "strict_policy", policy)
-            if settings["position"] + settings["size"] >= SAFE_RIGHT:
+            if settings["position"] + settings["size"] > SAFE_RIGHT:
                 return _reject("policy", "strict_policy", policy)
             if index and row["start"] < rows[index - 1]["end"]:
                 return _reject("policy", "strict_policy", policy)
